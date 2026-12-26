@@ -1,5 +1,11 @@
 const axios = require('axios');
-const { SYSTEM_PROMPT, buildStructuredUserPrompt } = require('./promptTemplates');
+const {
+  SYSTEM_PROMPT,
+  COMPARISON_SYSTEM_PROMPT,
+  buildStructuredUserPrompt,
+  buildComparisonPrompt,
+  extractReviewIssues,
+} = require('./promptTemplates');
 
 /**
  * Base AI Provider Abstract Interface
@@ -731,115 +737,323 @@ INSTRUCTIONS:
   }
 
   /**
-   * Code Comparison: Compares two versions of code, identifying fixes, regressions, and quality deltas
+   * Normalizes an issue list returned by an LLM comparison response
    */
-  async compareReviews({ originalCode, revisedCode, originalReview, programmingLanguage = 'python' }) {
-    if (process.env.OLLAMA_SIMULATE === 'true') {
-      const origLines = originalCode.split('\n').length;
-      const revLines = revisedCode.split('\n').length;
-      const originalScore = originalReview?.overallScore || 65;
-      const hasInjection =
-        revisedCode.includes('f"SELECT') ||
-        revisedCode.includes("f'SELECT") ||
-        revisedCode.includes("WHERE user='{") ||
-        revisedCode.includes("WHERE id = '{") ||
-        revisedCode.includes("user='{u}'");
-      const hasMutableDefault = revisedCode.includes('memo={}') || revisedCode.includes('memo=[]');
-      const isImproved = !hasInjection && !hasMutableDefault && revLines >= origLines - 10;
-      const newScore = isImproved ? Math.min(100, originalScore + 20) : Math.max(30, originalScore - 15);
+  normalizeComparisonIssues(rawList, defaultSeverity = 'Medium') {
+    if (!Array.isArray(rawList)) return [];
+    return rawList
+      .filter((item) => item && (typeof item === 'string' || typeof item === 'object'))
+      .map((item) => {
+        if (typeof item === 'string') {
+          return {
+            title: item.slice(0, 90),
+            severity: defaultSeverity,
+            explanation: item,
+            debuggingHint: '',
+          };
+        }
+        return {
+          title: item.title || item.name || item.issue || 'Identified Issue',
+          severity: ['Critical', 'High', 'Medium', 'Low'].includes(item.severity)
+            ? item.severity
+            : defaultSeverity,
+          explanation: item.explanation || item.description || item.reason || 'Detected during version diff audit.',
+          debuggingHint: item.debuggingHint || item.hint || '',
+        };
+      });
+  }
 
-      return {
-        scoreDelta: newScore - originalScore,
-        baseScore: originalScore,
-        revisedScore: newScore,
-        summary: isImproved
-          ? 'The revised code successfully addresses the identified defects, improving safety and algorithmic invariants.'
-          : 'The revised code introduces new potential issues or leaves existing flaws unresolved.',
-        fixedIssues: isImproved
-          ? [
-              {
-                title: 'Resolved Invariant Hazard',
-                explanation: 'Replaced dangerous construct with safe parameters / idioms.',
-              },
-            ]
-          : [],
-        newIssues: isImproved
-          ? []
-          : [
-              {
-                title: 'Potential Regression',
-                severity: 'Medium',
-                explanation: 'Revision alters boundary checks without sufficient validation.',
-              },
-            ],
-        qualityEvolution: isImproved
-          ? 'Code quality improved. Modularity and defensive programming standards are now respected.'
-          : 'Code quality degraded or remains unchanged.',
-        recommendations: isImproved
-          ? [
-              'Add parameterized integration tests to prevent future regressions.',
-              'Enforce automated linting for database queries.',
-            ]
-          : [
-              'Review input sanitization guidelines.',
-              'Refactor dynamic string construction into prepared statements.',
-            ],
-      };
+  /**
+   * Defensively validates & normalizes comparison results across all AI providers
+   */
+  validateAndNormalizeComparisonResponse(
+    parsed,
+    { originalCode = '', revisedCode = '', originalReview = null, revisedReview = null } = {}
+  ) {
+    const safeParsed = parsed && typeof parsed === 'object' ? parsed : {};
+    const clampScore = (val) => Math.max(0, Math.min(100, val));
+
+    const savedBase =
+      typeof originalReview?.overallScore === 'number' ? clampScore(Math.round(originalReview.overallScore)) : null;
+    const savedRevised =
+      typeof revisedReview?.overallScore === 'number' ? clampScore(Math.round(revisedReview.overallScore)) : null;
+
+    const parsedBase = parseInt(safeParsed.baseScore, 10);
+    const parsedRevised = parseInt(safeParsed.revisedScore, 10);
+    const parsedDelta = parseInt(safeParsed.scoreDelta, 10);
+
+    const baseScore = savedBase !== null ? savedBase : !isNaN(parsedBase) ? clampScore(parsedBase) : 70;
+    let revisedScore;
+    if (savedRevised !== null) {
+      revisedScore = savedRevised;
+    } else if (!isNaN(parsedRevised)) {
+      revisedScore = clampScore(parsedRevised);
+    } else if (!isNaN(parsedDelta)) {
+      revisedScore = clampScore(baseScore + parsedDelta);
+    } else {
+      revisedScore = baseScore;
+    }
+
+    const scoreDelta = revisedScore - baseScore;
+    const isIdenticalCode = originalCode.trim() === revisedCode.trim();
+
+    const storedOlderIssues = extractReviewIssues(originalReview);
+    const storedRevisedIssues = extractReviewIssues(revisedReview);
+
+    let olderIssues = this.normalizeComparisonIssues(safeParsed.olderIssues || safeParsed.originalIssues);
+    if (olderIssues.length === 0 && storedOlderIssues.length > 0) {
+      olderIssues = storedOlderIssues.map((i) => ({
+        title: i.title,
+        severity: i.severity || 'Medium',
+        explanation: i.explanation,
+        debuggingHint: i.debuggingHint || '',
+      }));
+    }
+
+    let fixedIssues = this.normalizeComparisonIssues(safeParsed.fixedIssues || safeParsed.resolvedIssues);
+    let unresolvedIssues = this.normalizeComparisonIssues(
+      safeParsed.unresolvedIssues || safeParsed.remainingIssues || safeParsed.issuesLeftToResolve
+    );
+    let newIssues = this.normalizeComparisonIssues(safeParsed.newIssues || safeParsed.regressions);
+
+    // Reconcile against persisted review findings if LLM omitted fixed/unresolved buckets
+    if (revisedReview && storedOlderIssues.length > 0 && fixedIssues.length === 0 && unresolvedIssues.length === 0) {
+      const revisedTitles = new Set(storedRevisedIssues.map((i) => (i.title || '').toLowerCase().trim()));
+      storedOlderIssues.forEach((issue) => {
+        const key = (issue.title || '').toLowerCase().trim();
+        if (revisedTitles.has(key) || isIdenticalCode) {
+          unresolvedIssues.push({
+            title: issue.title,
+            severity: issue.severity || 'Medium',
+            explanation: issue.explanation,
+            debuggingHint: issue.debuggingHint || 'Address this issue before finalizing the revision.',
+          });
+        } else {
+          fixedIssues.push({
+            title: issue.title,
+            severity: issue.severity || 'Medium',
+            explanation: `No longer flagged in the revised review (${revisedScore}/100).`,
+            debuggingHint: '',
+          });
+        }
+      });
+    }
+
+    if (revisedReview && storedRevisedIssues.length > 0 && newIssues.length === 0 && !isIdenticalCode) {
+      const olderTitles = new Set(storedOlderIssues.map((i) => (i.title || '').toLowerCase().trim()));
+      storedRevisedIssues.forEach((issue) => {
+        const key = (issue.title || '').toLowerCase().trim();
+        if (!olderTitles.has(key)) {
+          newIssues.push({
+            title: issue.title,
+            severity: issue.severity || 'Medium',
+            explanation: issue.explanation,
+            debuggingHint: issue.debuggingHint || '',
+          });
+        }
+      });
+    }
+
+    const summary =
+      (typeof safeParsed.summary === 'string' && safeParsed.summary.trim()) ||
+      (typeof safeParsed.evolutionSummary === 'string' && safeParsed.evolutionSummary.trim()) ||
+      (isIdenticalCode
+        ? 'Both selected versions contain identical source code. Existing findings remain unresolved until the code is updated.'
+        : scoreDelta > 0
+          ? `Code quality improved by +${scoreDelta} points (${baseScore}/100 to ${revisedScore}/100), resolving ${fixedIssues.length} older issue(s).`
+          : scoreDelta < 0
+            ? `Code quality regressed by ${scoreDelta} points (${baseScore}/100 to ${revisedScore}/100) with ${newIssues.length} newly introduced concern(s).`
+            : `Score remained steady at ${revisedScore}/100 across both versions with ${unresolvedIssues.length} unresolved item(s).`);
+
+    const qualityEvolution =
+      (typeof safeParsed.qualityEvolution === 'string' && safeParsed.qualityEvolution.trim()) ||
+      `Compared base version (${baseScore}/100) against revised version (${revisedScore}/100). Fixed: ${fixedIssues.length}, Unresolved: ${unresolvedIssues.length}, Newly Introduced: ${newIssues.length}.`;
+
+    const recommendations = Array.isArray(safeParsed.recommendations) && safeParsed.recommendations.length > 0
+      ? safeParsed.recommendations.filter((r) => typeof r === 'string' && r.trim())
+      : unresolvedIssues.length > 0
+        ? [`Resolve the ${unresolvedIssues.length} remaining issue(s) carried over from the older version.`]
+        : newIssues.length > 0
+          ? [`Address the ${newIssues.length} newly introduced issue(s) before merging.`]
+          : ['Add unit tests for boundary and edge cases to lock in the improvements.'];
+
+    return {
+      baseScore,
+      revisedScore,
+      scoreDelta,
+      isIdenticalCode,
+      summary,
+      olderIssues,
+      fixedIssues,
+      unresolvedIssues,
+      newIssues,
+      qualityEvolution,
+      recommendations,
+    };
+  }
+
+  /**
+   * Deterministic offline/simulation comparison anchored to real review diffs & code patterns
+   */
+  generateSimulatedComparison({ originalCode = '', revisedCode = '', originalReview = null, revisedReview = null }) {
+    const isIdentical = originalCode.trim() === revisedCode.trim();
+    const origLines = originalCode.split('\n');
+    const revLines = revisedCode.split('\n');
+    const changedLineCount = Math.abs(revLines.length - origLines.length) +
+      origLines.filter((line, idx) => revLines[idx] !== line).length;
+
+    const olderIssues = extractReviewIssues(originalReview);
+    const revisedIssues = extractReviewIssues(revisedReview);
+
+    const hasInjection = (code) =>
+      code.includes('f"SELECT') ||
+      code.includes("f'SELECT") ||
+      code.includes("WHERE user='{") ||
+      code.includes("WHERE id = '{") ||
+      code.includes("user='{u}'");
+    const hasMutableDefault = (code) => code.includes('memo={}') || code.includes('memo=[]');
+    const hasUnsafeOpen = (code) => code.includes('open(') && !code.includes('with open(');
+
+    const baseScore = typeof originalReview?.overallScore === 'number' ? originalReview.overallScore : 65;
+
+    if (revisedReview) {
+      const revisedScore = typeof revisedReview.overallScore === 'number' ? revisedReview.overallScore : baseScore;
+      const olderTitles = new Set(olderIssues.map((i) => i.title.toLowerCase().trim()));
+      const revisedTitles = new Set(revisedIssues.map((i) => i.title.toLowerCase().trim()));
+
+      const fixedIssues = isIdentical
+        ? []
+        : olderIssues.filter((i) => !revisedTitles.has(i.title.toLowerCase().trim()));
+      const unresolvedIssues = isIdentical
+        ? olderIssues
+        : olderIssues.filter((i) => revisedTitles.has(i.title.toLowerCase().trim()));
+      const newIssues = isIdentical
+        ? []
+        : revisedIssues.filter((i) => !olderTitles.has(i.title.toLowerCase().trim()));
+
+      return this.validateAndNormalizeComparisonResponse(
+        {
+          baseScore,
+          revisedScore,
+          scoreDelta: revisedScore - baseScore,
+          olderIssues,
+          fixedIssues,
+          unresolvedIssues,
+          newIssues,
+          summary: isIdentical
+            ? 'Both saved reviews inspect identical code; no defects were fixed or introduced.'
+            : `Revision modifies ${changedLineCount} line(s), moving score from ${baseScore}/100 to ${revisedScore}/100 (${fixedIssues.length} fixed, ${unresolvedIssues.length} remaining, ${newIssues.length} new).`,
+          qualityEvolution:
+            revisedScore > baseScore
+              ? `Quality evolved positively from "${originalReview?.title || 'Original'}" (${baseScore}/100) to "${revisedReview.title || 'Revised'}" (${revisedScore}/100).`
+              : revisedScore < baseScore
+                ? `Quality regressed from ${baseScore}/100 to ${revisedScore}/100 with ${newIssues.length} newly flagged issue(s).`
+                : `Quality metrics stayed at ${revisedScore}/100 between the selected reviews.`,
+        },
+        { originalCode, revisedCode, originalReview, revisedReview }
+      );
+    }
+
+    // Draft comparison against a saved review or raw snippet
+    const newIssues = [];
+    if (!hasInjection(originalCode) && hasInjection(revisedCode)) {
+      newIssues.push({
+        title: 'SQL Injection Regression',
+        severity: 'Critical',
+        explanation: 'Revised draft constructs SQL via string interpolation instead of parameterized queries.',
+      });
+    }
+    if (!hasMutableDefault(originalCode) && hasMutableDefault(revisedCode)) {
+      newIssues.push({
+        title: 'Mutable Default Argument Introduced',
+        severity: 'High',
+        explanation: 'Mutable default container persists state unexpectedly across function calls.',
+      });
+    }
+    if (!hasUnsafeOpen(originalCode) && hasUnsafeOpen(revisedCode)) {
+      newIssues.push({
+        title: 'Unclosed File Handle',
+        severity: 'Medium',
+        explanation: 'File opened without a context manager (with statement).',
+      });
+    }
+
+    const fixedIssues = [];
+    const unresolvedIssues = [];
+
+    olderIssues.forEach((issue) => {
+      const lower = (issue.title + ' ' + issue.explanation).toLowerCase();
+      const stillHasSql = lower.includes('sql') && hasInjection(revisedCode);
+      const stillHasMutable = lower.includes('mutable') && hasMutableDefault(revisedCode);
+      const stillHasOpen = lower.includes('file') && hasUnsafeOpen(revisedCode);
+      if (isIdentical || stillHasSql || stillHasMutable || stillHasOpen) {
+        unresolvedIssues.push(issue);
+      } else {
+        fixedIssues.push({
+          title: issue.title,
+          severity: issue.severity,
+          explanation: 'Older defect pattern was modified or removed in the revised code.',
+        });
+      }
+    });
+
+    if (olderIssues.length === 0 && !isIdentical && newIssues.length === 0 && hasUnsafeOpen(originalCode) && !hasUnsafeOpen(revisedCode)) {
+      fixedIssues.push({
+        title: 'Safe Resource Management (Context Manager)',
+        severity: 'Medium',
+        explanation: 'Replaced bare open() call with deterministic with-statement cleanup.',
+      });
+    }
+
+    const scoreShift = isIdentical
+      ? 0
+      : newIssues.length > 0
+        ? -15 * newIssues.length
+        : Math.min(25, Math.max(5, fixedIssues.length * 10 + 10));
+    const revisedScore = Math.max(0, Math.min(100, baseScore + scoreShift));
+
+    return this.validateAndNormalizeComparisonResponse(
+      {
+        baseScore,
+        revisedScore,
+        scoreDelta: revisedScore - baseScore,
+        olderIssues,
+        fixedIssues,
+        unresolvedIssues,
+        newIssues,
+        summary: isIdentical
+          ? 'The draft matches the original code verbatim.'
+          : `Analyzed ${changedLineCount} changed line(s): ${fixedIssues.length} older issue(s) resolved, ${unresolvedIssues.length} still pending, ${newIssues.length} regression(s) introduced.`,
+      },
+      { originalCode, revisedCode, originalReview, revisedReview: null }
+    );
+  }
+
+  /**
+   * Code Comparison: Compares two versions of code, identifying fixes, unresolved issues, regressions, and quality deltas
+   */
+  async compareReviews({ originalCode, revisedCode, originalReview, revisedReview = null, programmingLanguage = 'python' }) {
+    if (process.env.OLLAMA_SIMULATE === 'true') {
+      return this.generateSimulatedComparison({
+        originalCode,
+        revisedCode,
+        originalReview,
+        revisedReview,
+        programmingLanguage,
+      });
     }
 
     const baseUrl = this.getBaseUrl();
     const model = this.getModel();
     const timeoutMs = this.getTimeoutMs();
 
-    const comparePrompt = `You are a Principal Software Engineer performing a rigorous code diff and evolution review.
-
-LANGUAGE: ${programmingLanguage.toUpperCase()}
-
-ORIGINAL VERSION:
-\`\`\`${programmingLanguage}
-${originalCode}
-\`\`\`
-
-REVISED VERSION:
-\`\`\`${programmingLanguage}
-${revisedCode}
-\`\`\`
-
-ORIGINAL REVIEW FINDINGS:
-${JSON.stringify(originalReview?.reviewResult?.bugsAndErrors || originalReview?.reviewResult?.bugs || 'None provided')}
-
-TASK:
-1. Compare both versions.
-2. Identify which issues from the original version were FIXED.
-3. Highlight any NEWLY INTRODUCED errors, bugs, or regressions in the revised code.
-4. Explain how code quality, maintainability, and asymptotic complexity evolved.
-5. Provide a score delta (integer positive or negative).
-6. Provide actionable recommendations for further hardening.
-
-Respond ONLY with a valid JSON object matching this schema:
-{
-  "scoreDelta": <integer e.g. +15 or -10>,
-  "baseScore": <integer 0-100>,
-  "revisedScore": <integer 0-100>,
-  "summary": "<concise summary of changes and evolution>",
-  "fixedIssues": [
-    {
-      "title": "<title of fixed issue>",
-      "explanation": "<how the revised code fixed it>"
-    }
-  ],
-  "newIssues": [
-    {
-      "title": "<title of new bug or regression>",
-      "severity": "<'Critical' | 'High' | 'Medium' | 'Low'>",
-      "explanation": "<why this new issue exists in revised code>"
-    }
-  ],
-  "qualityEvolution": "<detailed explanation of changes in readability, maintainability, and complexity>",
-  "recommendations": [
-    "<actionable suggestion to further harden or refine the code>"
-  ]
-}`;
+    const comparePrompt = buildComparisonPrompt({
+      programmingLanguage,
+      originalCode,
+      revisedCode,
+      originalReview,
+      revisedReview,
+    });
 
     try {
       const response = await axios.post(
@@ -847,7 +1061,7 @@ Respond ONLY with a valid JSON object matching this schema:
         {
           model,
           messages: [
-            { role: 'system', content: 'You are an expert code comparison auditor. Respond only in valid JSON.' },
+            { role: 'system', content: COMPARISON_SYSTEM_PROMPT },
             { role: 'user', content: comparePrompt },
           ],
           format: 'json',
@@ -863,7 +1077,12 @@ Respond ONLY with a valid JSON object matching this schema:
       const content = response.data?.message?.content;
       if (!content) throw new Error('Ollama returned empty response for comparison.');
       const parsed = JSON.parse(content.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim());
-      return parsed;
+      return this.validateAndNormalizeComparisonResponse(parsed, {
+        originalCode,
+        revisedCode,
+        originalReview,
+        revisedReview,
+      });
     } catch (error) {
       if (error.code === 'ECONNREFUSED' || error.message.includes('ECONNREFUSED')) {
         const err = new Error(`Ollama runtime offline at ${baseUrl}. Ensure Ollama is running ('ollama serve').`);
@@ -989,6 +1208,10 @@ class OpenAICompatibleProvider extends OllamaProvider {
   }
 
   async chatFollowUp({ review, message, chatHistory = [] }) {
+    if (process.env.OLLAMA_SIMULATE === 'true') {
+      return super.chatFollowUp({ review, message, chatHistory });
+    }
+
     const systemPrompt = `You are VIBECRAFT Assistant, a senior code review mentor.
 Review context:
 - Overall Score: ${review.overallScore}/100
@@ -1038,13 +1261,24 @@ Rules:
     }
   }
 
-  async compareReviews({ originalCode, revisedCode, originalReview, programmingLanguage }) {
-    const comparePrompt = `Analyze the evolution between these two code revisions in ${programmingLanguage}:
-ORIGINAL CODE:
-${originalCode}
-REVISED CODE:
-${revisedCode}
-Return JSON strictly conforming to the requested schema.`;
+  async compareReviews({ originalCode, revisedCode, originalReview, revisedReview = null, programmingLanguage = 'python' }) {
+    if (process.env.OLLAMA_SIMULATE === 'true') {
+      return this.generateSimulatedComparison({
+        originalCode,
+        revisedCode,
+        originalReview,
+        revisedReview,
+        programmingLanguage,
+      });
+    }
+
+    const comparePrompt = buildComparisonPrompt({
+      programmingLanguage,
+      originalCode,
+      revisedCode,
+      originalReview,
+      revisedReview,
+    });
 
     try {
       const response = await axios.post(
@@ -1052,7 +1286,7 @@ Return JSON strictly conforming to the requested schema.`;
         {
           model: this.model,
           messages: [
-            { role: 'system', content: 'You are an expert code comparison auditor. Respond only in valid JSON.' },
+            { role: 'system', content: COMPARISON_SYSTEM_PROMPT },
             { role: 'user', content: comparePrompt },
           ],
           response_format: { type: 'json_object' },
@@ -1066,8 +1300,25 @@ Return JSON strictly conforming to the requested schema.`;
 
       const content = response.data?.choices?.[0]?.message?.content;
       if (!content) throw new Error(`${this.name} returned empty response for comparison.`);
-      const parsed = JSON.parse(content.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim());
-      return parsed;
+
+      let parsed;
+      const cleaned = content.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+      try {
+        parsed = JSON.parse(cleaned);
+      } catch {
+        const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
+        if (!jsonMatch) {
+          throw new Error(`${this.name} returned non-JSON comparison output.`);
+        }
+        parsed = JSON.parse(jsonMatch[0]);
+      }
+
+      return this.validateAndNormalizeComparisonResponse(parsed, {
+        originalCode,
+        revisedCode,
+        originalReview,
+        revisedReview,
+      });
     } catch (error) {
       if (error.response?.data?.error) {
         const msg = error.response.data.error.message || JSON.stringify(error.response.data.error);

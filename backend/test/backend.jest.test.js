@@ -478,9 +478,113 @@ def broken():
       expect(res.body.success).toBe(true);
       const { comparison } = res.body;
       expect(typeof comparison.scoreDelta).toBe('number');
+      expect(Array.isArray(comparison.olderIssues)).toBe(true);
       expect(Array.isArray(comparison.fixedIssues)).toBe(true);
+      expect(Array.isArray(comparison.unresolvedIssues)).toBe(true);
       expect(Array.isArray(comparison.newIssues)).toBe(true);
       expect(Array.isArray(comparison.recommendations)).toBe(true);
+    });
+
+    it('should compare two saved reviews and return older, fixed, unresolved, and new issues with exact scores (200 OK)', async () => {
+      const olderRev = await CodeReview.create({
+        userId: userAId,
+        title: 'Binary Search v1 (Buggy)',
+        programmingLanguage: 'python',
+        reviewMode: 'detailed',
+        sourceCode: 'def bs(arr, t):\n  l, r = 0, len(arr)\n  while l < r:\n    m = (l + r) // 2\n    if arr[m] == t: return m\n    elif arr[m] < t: l = m\n    else: r = m',
+        overallScore: 65,
+        reviewResult: {
+          summary: 'Off-by-one and infinite loop risk when updating left pointer.',
+          bugsAndErrors: [
+            {
+              title: 'Infinite Loop on Left Pointer Update',
+              category: 'Logical Error',
+              severity: 'High',
+              lineNumber: 6,
+              explanation: 'l = m without +1 can stall when l + 1 == r.',
+              debuggingHint: 'Use l = m + 1.',
+            },
+            {
+              title: 'Missing Empty Input Guard',
+              category: 'Logical Error',
+              severity: 'Low',
+              lineNumber: 1,
+              explanation: 'Function does not return -1 explicitly when missing.',
+              debuggingHint: 'Return -1 after loop.',
+            },
+          ],
+        },
+      });
+
+      const newerRev = await CodeReview.create({
+        userId: userAId,
+        title: 'Binary Search v2 (Improved)',
+        programmingLanguage: 'python',
+        reviewMode: 'detailed',
+        sourceCode: 'def bs(arr, t):\n  l, r = 0, len(arr) - 1\n  while l <= r:\n    m = (l + r) // 2\n    if arr[m] == t: return m\n    elif arr[m] < t: l = m + 1\n    else: r = m - 1',
+        overallScore: 90,
+        reviewResult: {
+          summary: 'Loop invariant fixed, still missing explicit -1 return.',
+          bugsAndErrors: [
+            {
+              title: 'Missing Empty Input Guard',
+              category: 'Logical Error',
+              severity: 'Low',
+              lineNumber: 1,
+              explanation: 'Function still relies on implicit None instead of returning -1.',
+              debuggingHint: 'Return -1 after loop.',
+            },
+          ],
+        },
+      });
+
+      const res = await request(app)
+        .post('/api/reviews/compare')
+        .set('Authorization', `Bearer ${userAToken}`)
+        .send({
+          baseReviewId: olderRev._id.toString(),
+          comparisonReviewId: newerRev._id.toString(),
+        })
+        .expect(200);
+
+      expect(res.body.success).toBe(true);
+      const { comparison } = res.body;
+      expect(comparison.baseScore).toBe(65);
+      expect(comparison.revisedScore).toBe(90);
+      expect(comparison.scoreDelta).toBe(25);
+      expect(comparison.olderIssues.length).toBe(2);
+      expect(comparison.fixedIssues.some((i) => i.title.includes('Infinite Loop'))).toBe(true);
+      expect(comparison.unresolvedIssues.some((i) => i.title.includes('Missing Empty Input Guard'))).toBe(true);
+      expect(comparison.summary.length).toBeGreaterThan(15);
+    });
+
+    it('should normalize sparse cloud LLM comparison output without dropping scores or issues', () => {
+      const provider = new OllamaProvider();
+      const normalized = provider.validateAndNormalizeComparisonResponse(
+        { randomKey: 'unexpected shape from cloud LLM' },
+        {
+          originalCode: 'def f(): pass',
+          revisedCode: 'def f(x): return x',
+          originalReview: {
+            overallScore: 65,
+            reviewResult: {
+              bugsAndErrors: [{ title: 'No-op stub', severity: 'Medium', explanation: 'Function does nothing.' }],
+            },
+          },
+          revisedReview: {
+            overallScore: 100,
+            reviewResult: { bugsAndErrors: [] },
+          },
+        }
+      );
+
+      expect(normalized.baseScore).toBe(65);
+      expect(normalized.revisedScore).toBe(100);
+      expect(normalized.scoreDelta).toBe(35);
+      expect(normalized.olderIssues.length).toBe(1);
+      expect(normalized.fixedIssues.length).toBe(1);
+      expect(normalized.unresolvedIssues.length).toBe(0);
+      expect(normalized.summary).toContain('+35');
     });
 
     it('should persist user questions and assistant answers in chatMessages (200 OK)', async () => {

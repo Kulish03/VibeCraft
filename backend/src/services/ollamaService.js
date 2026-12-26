@@ -26,9 +26,9 @@ const chatFollowUpWithOllama = async ({ review, message, chatHistory = [] }) => 
   return await provider.chatFollowUp({ review, message, chatHistory });
 };
 
-const compareCodeWithOllama = async ({ originalCode, revisedCode, originalReview, programmingLanguage }) => {
+const compareCodeWithOllama = async ({ originalCode, revisedCode, originalReview, revisedReview, programmingLanguage }) => {
   const provider = getAIProvider();
-  return await provider.compareReviews({ originalCode, revisedCode, originalReview, programmingLanguage });
+  return await provider.compareReviews({ originalCode, revisedCode, originalReview, revisedReview, programmingLanguage });
 };
 
 const checkOllamaHealth = async () => {

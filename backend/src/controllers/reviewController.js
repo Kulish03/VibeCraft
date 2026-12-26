@@ -303,6 +303,7 @@ const compareCodeReviews = async (req, res, next) => {
     let baseCode = originalCode;
     let newCode = revisedCode;
     let baseReview = null;
+    let compReview = null;
     let lang = programmingLanguage || 'python';
 
     // If review IDs were provided, fetch them from DB
@@ -325,7 +326,7 @@ const compareCodeReviews = async (req, res, next) => {
       if (!mongoose.Types.ObjectId.isValid(comparisonReviewId)) {
         return res.status(400).json({ success: false, message: 'Invalid comparison review ID.' });
       }
-      const compReview = await CodeReview.findById(comparisonReviewId);
+      compReview = await CodeReview.findById(comparisonReviewId);
       if (!compReview) {
         return res.status(404).json({ success: false, message: 'Comparison code review not found.' });
       }
@@ -353,6 +354,7 @@ const compareCodeReviews = async (req, res, next) => {
       originalCode: baseCode,
       revisedCode: newCode,
       originalReview: baseReview,
+      revisedReview: compReview,
       programmingLanguage: lang,
     });
 
