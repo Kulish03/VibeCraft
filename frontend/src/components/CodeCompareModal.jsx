@@ -1,15 +1,19 @@
 import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { 
-  X, 
-  GitCompare, 
-  ArrowRight, 
-  CheckCircle2, 
-  AlertTriangle, 
-  TrendingUp, 
-  TrendingDown, 
+import {
+  X,
+  GitCompare,
+  ArrowRight,
+  CheckCircle2,
+  AlertTriangle,
+  AlertCircle,
+  Clock,
+  TrendingUp,
+  TrendingDown,
+  Minus,
   Sparkles,
-  Layers
+  Layers,
+  Lightbulb,
 } from 'lucide-react';
 import api from '../services/api';
 
@@ -26,12 +30,36 @@ const CodeCompareModal = ({ baseReview, allReviews = [], onClose }) => {
   useEffect(() => {
     if (baseReview) {
       setSelectedBaseId(baseReview._id);
-      const other = allReviews.find((r) => r._id !== baseReview._id && r.programmingLanguage === baseReview.programmingLanguage);
-      if (other) {
-        setComparisonId(other._id);
-      }
+      const other =
+        allReviews.find((r) => r._id !== baseReview._id && r.programmingLanguage === baseReview.programmingLanguage) ||
+        allReviews.find((r) => r._id !== baseReview._id);
+      setComparisonId(other ? other._id : '');
+      setComparisonResult(null);
+      setError('');
     }
   }, [baseReview, allReviews]);
+
+  const handleBaseChange = (newBaseId) => {
+    setSelectedBaseId(newBaseId);
+    setComparisonResult(null);
+    setError('');
+    if (newBaseId === comparisonId) {
+      const nextAlt = allReviews.find((r) => r._id !== newBaseId);
+      setComparisonId(nextAlt ? nextAlt._id : '');
+    }
+  };
+
+  const handleComparisonChange = (newCompId) => {
+    setComparisonId(newCompId);
+    setComparisonResult(null);
+    setError('');
+  };
+
+  const handleModeSwitch = (mode) => {
+    setCompareMode(mode);
+    setComparisonResult(null);
+    setError('');
+  };
 
   const handleRunComparison = async () => {
     setError('');
@@ -107,13 +135,13 @@ const CodeCompareModal = ({ baseReview, allReviews = [], onClose }) => {
                 <div style={{ display: 'flex', gap: '0.5rem' }}>
                   <button
                     className={`filter-pill ${compareMode === 'review' ? 'active' : ''}`}
-                    onClick={() => setCompareMode('review')}
+                    onClick={() => handleModeSwitch('review')}
                   >
                     Compare 2 Saved Reviews
                   </button>
                   <button
                     className={`filter-pill ${compareMode === 'custom' ? 'active' : ''}`}
-                    onClick={() => setCompareMode('custom')}
+                    onClick={() => handleModeSwitch('custom')}
                   >
                     Compare with New Draft Code
                   </button>
@@ -138,7 +166,7 @@ const CodeCompareModal = ({ baseReview, allReviews = [], onClose }) => {
                   </label>
                   <select
                     value={selectedBaseId}
-                    onChange={(e) => setSelectedBaseId(e.target.value)}
+                    onChange={(e) => handleBaseChange(e.target.value)}
                     className="select-control"
                     style={{ width: '100%' }}
                   >
@@ -163,7 +191,7 @@ const CodeCompareModal = ({ baseReview, allReviews = [], onClose }) => {
                     </label>
                     <select
                       value={comparisonId}
-                      onChange={(e) => setComparisonId(e.target.value)}
+                      onChange={(e) => handleComparisonChange(e.target.value)}
                       className="select-control"
                       style={{ width: '100%' }}
                     >
@@ -215,115 +243,215 @@ const CodeCompareModal = ({ baseReview, allReviews = [], onClose }) => {
             )}
 
             {/* Comparison Results Card */}
-            {comparisonResult && (
-              <motion.div
-                initial={{ opacity: 0, y: 15 }}
-                animate={{ opacity: 1, y: 0 }}
-                style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}
-              >
-                {/* Score Delta Banner */}
-                <div
-                  className="section-card"
-                  style={{
-                    background: comparisonResult.scoreDelta >= 0 ? '#ECFDF5' : '#FEF2F2',
-                    border: `1px solid ${comparisonResult.scoreDelta >= 0 ? '#A7F3D0' : '#FECACA'}`,
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    padding: '1.25rem 1.5rem',
-                  }}
+            {comparisonResult && (() => {
+              const delta = Number.isFinite(Number(comparisonResult.scoreDelta)) ? Number(comparisonResult.scoreDelta) : 0;
+              const baseScore = Number.isFinite(Number(comparisonResult.baseScore))
+                ? Number(comparisonResult.baseScore)
+                : currentBaseReview?.overallScore ?? '—';
+              const revisedScore = Number.isFinite(Number(comparisonResult.revisedScore))
+                ? Number(comparisonResult.revisedScore)
+                : currentCompReview?.overallScore ?? '—';
+
+              const isImproved = delta > 0;
+              const isRegression = delta < 0;
+
+              const bannerTheme = isImproved
+                ? { bg: '#ECFDF5', border: '#A7F3D0', text: '#065F46', badge: 'badge-success', label: 'Improvement' }
+                : isRegression
+                  ? { bg: '#FEF2F2', border: '#FECACA', text: '#991B1B', badge: 'badge-danger', label: 'Regression' }
+                  : { bg: '#F8FAFC', border: '#CBD5E1', text: '#334155', badge: 'badge-neutral', label: 'No Score Change' };
+
+              const olderIssues = comparisonResult.olderIssues || [];
+              const fixedIssues = comparisonResult.fixedIssues || [];
+              const unresolvedIssues = comparisonResult.unresolvedIssues || [];
+              const newIssues = comparisonResult.newIssues || [];
+
+              const issueBuckets = [
+                {
+                  key: 'older',
+                  title: `Older Version Issues (${olderIssues.length})`,
+                  items: olderIssues,
+                  icon: <AlertCircle size={16} color="#475569" />,
+                  topColor: '#64748B',
+                  titleColor: '#334155',
+                  cardBg: '#F8FAFC',
+                  cardBorder: '#E2E8F0',
+                  badgePrefix: '📌',
+                  emptyText: 'No defects were recorded in the older version.',
+                  emptyColor: 'var(--text-muted)',
+                },
+                {
+                  key: 'fixed',
+                  title: `Fixed Issues (${fixedIssues.length})`,
+                  items: fixedIssues,
+                  icon: <CheckCircle2 size={16} color="var(--success)" />,
+                  topColor: 'var(--success)',
+                  titleColor: '#065F46',
+                  cardBg: '#F0FDF4',
+                  cardBorder: '#BBF7D0',
+                  badgePrefix: '✅',
+                  emptyText: 'No previous defects were confirmed as resolved in this revision.',
+                  emptyColor: 'var(--text-muted)',
+                },
+                {
+                  key: 'unresolved',
+                  title: `Issues Left to Be Resolved (${unresolvedIssues.length})`,
+                  items: unresolvedIssues,
+                  icon: <Clock size={16} color="#D97706" />,
+                  topColor: '#F59E0B',
+                  titleColor: '#92400E',
+                  cardBg: '#FFFBEB',
+                  cardBorder: '#FDE68A',
+                  badgePrefix: '⏳',
+                  emptyText: 'All previously detected issues have been addressed!',
+                  emptyColor: 'var(--success)',
+                },
+                {
+                  key: 'new',
+                  title: `Newly Introduced Issues (${newIssues.length})`,
+                  items: newIssues,
+                  icon: <AlertTriangle size={16} color="var(--danger)" />,
+                  topColor: 'var(--danger)',
+                  titleColor: '#991B1B',
+                  cardBg: '#FEF2F2',
+                  cardBorder: '#FECACA',
+                  badgePrefix: '⚠️',
+                  emptyText: 'Clean revision. No new bugs or regressions detected!',
+                  emptyColor: 'var(--success)',
+                },
+              ];
+
+              return (
+                <motion.div
+                  initial={{ opacity: 0, y: 15 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}
                 >
-                  <div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                      {comparisonResult.scoreDelta >= 0 ? (
-                        <TrendingUp size={22} color="var(--success)" />
-                      ) : (
-                        <TrendingDown size={22} color="var(--danger)" />
-                      )}
-                      <span style={{ fontSize: '1.15rem', fontWeight: 800, color: comparisonResult.scoreDelta >= 0 ? '#065F46' : '#991B1B' }}>
-                        Score Evolution: {comparisonResult.scoreDelta >= 0 ? `+${comparisonResult.scoreDelta}` : comparisonResult.scoreDelta} Points
-                      </span>
-                    </div>
-                    <div style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', marginTop: '0.25rem' }}>
-                      Base Score: {comparisonResult.baseScore}/100 ➔ Revised Score: {comparisonResult.revisedScore}/100
-                    </div>
-                  </div>
-
-                  <span className={`badge ${comparisonResult.scoreDelta >= 0 ? 'badge-success' : 'badge-danger'}`} style={{ fontSize: '0.9rem' }}>
-                    {comparisonResult.scoreDelta >= 0 ? 'Improvement' : 'Regression'}
-                  </span>
-                </div>
-
-                {/* Summary */}
-                <div className="section-card">
-                  <div className="section-card-title">
-                    <Sparkles size={16} color="var(--primary-600)" />
-                    <span>Evolution Summary</span>
-                  </div>
-                  <p style={{ fontSize: '0.9rem', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-                    {comparisonResult.summary}
-                  </p>
-                </div>
-
-                {/* Fixed Issues & New Regressions Grid */}
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '1rem' }}>
-                  {/* Fixed Issues */}
-                  <div className="section-card" style={{ borderTop: '3px solid var(--success)' }}>
-                    <div className="section-card-title" style={{ color: '#065F46' }}>
-                      <CheckCircle2 size={16} color="var(--success)" />
-                      <span>Fixed Issues ({comparisonResult.fixedIssues?.length || 0})</span>
-                    </div>
-                    {comparisonResult.fixedIssues && comparisonResult.fixedIssues.length > 0 ? (
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-                        {comparisonResult.fixedIssues.map((fix, idx) => (
-                          <div key={idx} style={{ background: '#F0FDF4', padding: '0.6rem 0.75rem', borderRadius: '4px', border: '1px solid #BBF7D0' }}>
-                            <div style={{ fontWeight: 700, fontSize: '0.85rem', color: '#166534' }}>✅ {fix.title}</div>
-                            <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: '0.15rem' }}>{fix.explanation}</div>
-                          </div>
-                        ))}
+                  {/* Score Delta Banner */}
+                  <div
+                    className="section-card"
+                    style={{
+                      background: bannerTheme.bg,
+                      border: `1px solid ${bannerTheme.border}`,
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      padding: '1.25rem 1.5rem',
+                      gap: '1rem',
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                        {isImproved ? (
+                          <TrendingUp size={22} color="var(--success)" />
+                        ) : isRegression ? (
+                          <TrendingDown size={22} color="var(--danger)" />
+                        ) : (
+                          <Minus size={22} color="#475569" />
+                        )}
+                        <span style={{ fontSize: '1.15rem', fontWeight: 800, color: bannerTheme.text }}>
+                          Score Evolution: {delta > 0 ? `+${delta}` : delta} Points
+                        </span>
                       </div>
-                    ) : (
-                      <p style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>No previous defects were confirmed as resolved in this revision.</p>
-                    )}
-                  </div>
-
-                  {/* New Issues */}
-                  <div className="section-card" style={{ borderTop: '3px solid var(--danger)' }}>
-                    <div className="section-card-title" style={{ color: '#991B1B' }}>
-                      <AlertTriangle size={16} color="var(--danger)" />
-                      <span>Newly Introduced Issues ({comparisonResult.newIssues?.length || 0})</span>
-                    </div>
-                    {comparisonResult.newIssues && comparisonResult.newIssues.length > 0 ? (
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-                        {comparisonResult.newIssues.map((bug, idx) => (
-                          <div key={idx} style={{ background: '#FEF2F2', padding: '0.6rem 0.75rem', borderRadius: '4px', border: '1px solid #FECACA' }}>
-                            <div style={{ fontWeight: 700, fontSize: '0.85rem', color: '#991B1B' }}>⚠️ [{bug.severity || 'Medium'}] {bug.title}</div>
-                            <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: '0.15rem' }}>{bug.explanation}</div>
-                          </div>
-                        ))}
+                      <div style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', marginTop: '0.25rem' }}>
+                        Base Score: {baseScore}/100 ➔ Revised Score: {revisedScore}/100
+                        {comparisonResult.isIdenticalCode && ' • Note: Source code is identical between versions'}
                       </div>
-                    ) : (
-                      <p style={{ fontSize: '0.85rem', color: 'var(--success)', display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
-                        <CheckCircle2 size={15} /> Clean revision. No new bugs or regressions detected!
-                      </p>
-                    )}
-                  </div>
-                </div>
+                    </div>
 
-                {/* Quality Evolution Narrative */}
-                {comparisonResult.qualityEvolution && (
+                    <span className={`badge ${bannerTheme.badge}`} style={{ fontSize: '0.9rem' }}>
+                      {bannerTheme.label}
+                    </span>
+                  </div>
+
+                  {/* Summary */}
                   <div className="section-card">
                     <div className="section-card-title">
-                      <Layers size={16} color="var(--primary-600)" />
-                      <span>Quality & Maintainability Evolution</span>
+                      <Sparkles size={16} color="var(--primary-600)" />
+                      <span>Evolution Summary</span>
                     </div>
-                    <p style={{ fontSize: '0.875rem', color: 'var(--text-secondary)', lineHeight: 1.6 }}>
-                      {comparisonResult.qualityEvolution}
+                    <p style={{ fontSize: '0.9rem', color: 'var(--text-secondary)', lineHeight: 1.6 }}>
+                      {comparisonResult.summary}
                     </p>
                   </div>
-                )}
-              </motion.div>
-            )}
+
+                  {/* 4-Quadrant Issue Tracking Grid */}
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '1rem' }}>
+                    {issueBuckets.map((bucket) => (
+                      <div key={bucket.key} className="section-card" style={{ borderTop: `3px solid ${bucket.topColor}` }}>
+                        <div className="section-card-title" style={{ color: bucket.titleColor }}>
+                          {bucket.icon}
+                          <span>{bucket.title}</span>
+                        </div>
+                        {bucket.items.length > 0 ? (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                            {bucket.items.map((item, idx) => (
+                              <div
+                                key={idx}
+                                style={{
+                                  background: bucket.cardBg,
+                                  padding: '0.65rem 0.75rem',
+                                  borderRadius: '4px',
+                                  border: `1px solid ${bucket.cardBorder}`,
+                                }}
+                              >
+                                <div style={{ fontWeight: 700, fontSize: '0.85rem', color: bucket.titleColor }}>
+                                  {bucket.badgePrefix} {item.severity ? `[${item.severity}] ` : ''}{item.title}
+                                </div>
+                                <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: '0.2rem', lineHeight: 1.45 }}>
+                                  {item.explanation}
+                                </div>
+                                {item.debuggingHint && (
+                                  <div style={{ fontSize: '0.78rem', color: '#92400E', marginTop: '0.25rem', fontStyle: 'italic' }}>
+                                    Hint: {item.debuggingHint}
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <p style={{ fontSize: '0.85rem', color: bucket.emptyColor, display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+                            {bucket.emptyColor === 'var(--success)' && <CheckCircle2 size={15} />}
+                            <span>{bucket.emptyText}</span>
+                          </p>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Quality Evolution Narrative */}
+                  {comparisonResult.qualityEvolution && (
+                    <div className="section-card">
+                      <div className="section-card-title">
+                        <Layers size={16} color="var(--primary-600)" />
+                        <span>Quality &amp; Maintainability Evolution</span>
+                      </div>
+                      <p style={{ fontSize: '0.875rem', color: 'var(--text-secondary)', lineHeight: 1.6 }}>
+                        {comparisonResult.qualityEvolution}
+                      </p>
+                    </div>
+                  )}
+
+                  {/* Actionable Recommendations */}
+                  {Array.isArray(comparisonResult.recommendations) && comparisonResult.recommendations.length > 0 && (
+                    <div className="section-card">
+                      <div className="section-card-title">
+                        <Lightbulb size={16} color="var(--primary-600)" />
+                        <span>Recommended Next Steps</span>
+                      </div>
+                      <ul style={{ margin: 0, paddingLeft: '1.25rem', display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+                        {comparisonResult.recommendations.map((rec, idx) => (
+                          <li key={idx} style={{ fontSize: '0.875rem', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+                            {rec}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </motion.div>
+              );
+            })()}
           </div>
         </motion.div>
       </div>

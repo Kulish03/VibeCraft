@@ -100,7 +100,7 @@ int main() {
 }`,
 
   java: `public class PalindromeValidator {
-    /**
+    /** 
      * Validates whether string is palindrome in O(1) auxiliary space.
      */
     public static boolean isPalindrome(String s) {
